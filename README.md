@@ -70,4 +70,3 @@ reference-only: the extractor is instructed to take ideas, fully rewritten. Keep
 Notes: OCR of scanned DLI books inside the container is CPU-heavy — Benham's IAPSOP copy avoids
 this (already text-indexed), so consider running Benham-only first as your validation pass.
 The job exits when done; a stopped service accrues no compute cost.
-# palmistry

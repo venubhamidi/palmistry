@@ -2,6 +2,7 @@
 # copyright_status governs how the extractor treats each source (see extract.md)
 sources:
   - id: benham_1900
+    enabled: true
     title: "The Laws of Scientific Hand Reading"
     author: "William G. Benham"
     year: 1900
@@ -11,6 +12,7 @@ sources:
     notes: "IAPSOP copy is text-indexed (skips OCR). ~600pp, the master rule catalog."
 
   - id: cheiro_language
+    enabled: false   # flip to true after filling url
     title: "The Language of the Hand"
     author: "Cheiro (William John Warner)"
     year: 1894
@@ -19,6 +21,7 @@ sources:
     notes: "Indian-influenced Western palmistry. Fill URL before running."
 
   - id: sen_hast_samudrika
+    enabled: false  # flip to true after filling url
     title: "Hast Samudrika Shastra"
     author: "K. C. Sen"
     year: 1960

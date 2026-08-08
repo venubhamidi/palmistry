@@ -29,8 +29,17 @@ WORKERS = int(os.environ.get("KB_WORKERS", "4"))          # parallel "subagents"
 CHUNK_TOKENS = 12000                                       # ~ chapter-sized pieces
 
 # ---------------------------------------------------------------- stage 1: download
+def _ready(src):
+    """A source participates only if enabled (default true) and has a URL."""
+    if not src.get("enabled", True):
+        print(f"[off]  {src['id']}: disabled in sources.yaml"); return False
+    if not str(src.get("url", "")).strip():
+        print(f"[warn] {src['id']}: no URL configured, skipping"); return False
+    return True
+
 def download():
     for src in CFG["sources"]:
+        if not _ready(src): continue
         dest = RAW / f"{src['id']}.pdf"
         if dest.exists():
             print(f"[skip] {src['id']} already downloaded"); continue
@@ -47,6 +56,7 @@ def extract_text():
     for src in CFG["sources"]:
         pdf = RAW / f"{src['id']}.pdf"; txt = TEXT / f"{src['id']}.txt"
         if txt.exists(): print(f"[skip] text {src['id']}"); continue
+        if not pdf.exists(): print(f"[warn] {src['id']}: no PDF on disk, skipping"); continue
         subprocess.run(["pdftotext", "-layout", str(pdf), str(txt)], check=False)
         if not txt.exists() or txt.stat().st_size < 50_000:  # likely image-only scan
             print(f"[ocr] {src['id']} needs OCR (this is the slow part)")
@@ -59,7 +69,9 @@ def extract_text():
 # ---------------------------------------------------------------- stage 3: chunk
 def chunk():
     for src in CFG["sources"]:
-        txt = (TEXT / f"{src['id']}.txt").read_text(errors="ignore")
+        tf = TEXT / f"{src['id']}.txt"
+        if not tf.exists(): print(f"[warn] {src['id']}: no text on disk, skipping"); continue
+        txt = tf.read_text(errors="ignore")
         # split on chapter headings first, then size-cap
         parts = re.split(r"\n(?=CHAPTER\s+[IVXLC\d]+|Chapter\s+[IVXLC\d]+)", txt)
         pieces, buf = [], ""
