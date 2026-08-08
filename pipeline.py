@@ -9,7 +9,7 @@ Usage:
     python pipeline.py --all            # run everything
     python pipeline.py --stage extract  # run one stage
 """
-import argparse, hashlib, json, os, re, sys, time
+import argparse, hashlib, json, os, re, shutil, sys, time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
@@ -58,33 +58,70 @@ def extract_text():
         if txt.exists(): print(f"[skip] text {src['id']}"); continue
         if not pdf.exists(): print(f"[warn] {src['id']}: no PDF on disk, skipping"); continue
         subprocess.run(["pdftotext", "-layout", str(pdf), str(txt)], check=False)
-        if not txt.exists() or txt.stat().st_size < 50_000:  # likely image-only scan
-            print(f"[ocr] {src['id']} needs OCR (this is the slow part)")
-            ocred = RAW / f"{src['id']}_ocr.pdf"
-            subprocess.run(["ocrmypdf", "--force-ocr", "--jobs", "4",
-                            str(pdf), str(ocred)], check=True)
-            subprocess.run(["pdftotext", "-layout", str(ocred), str(txt)], check=True)
+        got = txt.stat().st_size if txt.exists() else 0
+        # OCR only when yield is poor RELATIVE to the PDF (image-only scans yield ~0 text
+        # from big files). Threshold tunable; a small but text-rich PDF must NOT trigger OCR.
+        min_ratio = float(os.environ.get("KB_MIN_TEXT_RATIO", "0.005"))  # 0.5% of PDF bytes
+        if got < pdf.stat().st_size * min_ratio:
+            if shutil.which("ocrmypdf") is None:
+                if got > 0:
+                    print(f"[warn] {src['id']}: low text yield and ocrmypdf missing — "
+                          f"using {got//1024} KB as-is; install ocrmypdf for scanned books")
+                else:
+                    raise RuntimeError(f"{src['id']}: no text extracted and ocrmypdf not "
+                                       f"installed — cannot proceed with this source")
+            else:
+                print(f"[ocr] {src['id']} low text yield ({got//1024} KB) — running OCR (slow)")
+                ocred = RAW / f"{src['id']}_ocr.pdf"
+                subprocess.run(["ocrmypdf", "--force-ocr", "--jobs", "4",
+                                str(pdf), str(ocred)], check=True)
+                subprocess.run(["pdftotext", "-layout", str(ocred), str(txt)], check=True)
         print(f"[text] {src['id']}: {txt.stat().st_size//1024} KB")
 
 # ---------------------------------------------------------------- stage 3: chunk
+def _split_text(txt: str, limit: int) -> list:
+    """Chapter-aware if headings exist; always size-safe regardless.
+    1) split on chapter-ish headings (case-insensitive, tolerant of leading spaces)
+    2) hard-split any oversized part at paragraph boundaries
+    3) coalesce small parts up to the limit"""
+    parts = re.split(r"\n(?=\s*CHAPTER\s+[IVXLC\d]+)", txt, flags=re.IGNORECASE)
+    sized = []
+    for p in parts:
+        while len(p) > limit:
+            cut = p.rfind("\n\n", limit // 2, limit)   # prefer paragraph boundary
+            if cut == -1:
+                cut = p.rfind("\n", limit // 2, limit)  # else line boundary
+            if cut == -1:
+                cut = limit                              # else hard cut
+            sized.append(p[:cut]); p = p[cut:]
+        if p.strip(): sized.append(p)
+    merged, buf = [], ""
+    for p in sized:
+        if len(buf) + len(p) <= limit:
+            buf += p
+        else:
+            if buf.strip(): merged.append(buf)
+            buf = p
+    if buf.strip(): merged.append(buf)
+    return merged
+
 def chunk():
+    total = 0
     for src in CFG["sources"]:
         tf = TEXT / f"{src['id']}.txt"
         if not tf.exists(): print(f"[warn] {src['id']}: no text on disk, skipping"); continue
         txt = tf.read_text(errors="ignore")
-        # split on chapter headings first, then size-cap
-        parts = re.split(r"\n(?=CHAPTER\s+[IVXLC\d]+|Chapter\s+[IVXLC\d]+)", txt)
-        pieces, buf = [], ""
-        for p in parts:
-            if len(buf) + len(p) < CHUNK_TOKENS * 4:  # ~4 chars/token
-                buf += p
-            else:
-                if buf.strip(): pieces.append(buf); buf = p
-        if buf.strip(): pieces.append(buf)
+        pieces = _split_text(txt, CHUNK_TOKENS * 4)  # ~4 chars/token
+        if not pieces:
+            raise RuntimeError(f"{src['id']}: chunker produced 0 chunks from "
+                               f"{len(txt)//1024} KB of text — refusing to continue")
         for i, piece in enumerate(pieces):
             f = CHUNKS / f"{src['id']}__{i:03d}.txt"
             if not f.exists(): f.write_text(piece)
         print(f"[chunk] {src['id']}: {len(pieces)} chunks")
+        total += len(pieces)
+    if total == 0:
+        raise RuntimeError("No chunks produced from any source — nothing to extract")
 
 # ---------------------------------------------------------------- stage 4: LLM extraction (parallel)
 EXTRACT_PROMPT = (ROOT / "prompts" / "extract.md").read_text()
@@ -150,6 +187,8 @@ def merge_dedupe():
             else:
                 frag["kb_id"] = f"KB-{len(all_frags):04d}"
                 seen[key] = frag; all_frags.append(frag)
+    if not all_frags:
+        raise RuntimeError("0 fragments extracted — check extraction stage logs before merging")
     out = FINAL / "kb_merged.yaml"
     out.write_text(yaml.safe_dump({"version": "raw-merged", "count": len(all_frags),
                                    "fragments": all_frags}, allow_unicode=True, width=100))
@@ -176,10 +215,16 @@ def safety_pass():
         raw = re.sub(r"^```ya?ml\s*|```\s*$", "", raw.strip(), flags=re.M)
         reframed += (yaml.safe_load(raw) or {}).get("fragments", [])
         print(f"  reframed batch {i//20 + 1}")
-    # verify reframes are actually clean now; drop any that still trip
-    final_frags = clean + [f for f in reframed
-                           if not any(re.search(b, json.dumps(f).lower()) for b in BANNED)]
-    dropped = len(reframed) - (len(final_frags) - len(clean))
+    # verify reframes are clean in USER-FACING fields only; original_claim is the audit
+    # trail and legitimately retains the source's banned wording — never scan it here.
+    def _user_facing_clean(f):
+        visible = " ".join(str(f.get(k, "")) for k in ("interpretation", "meaning_core")).lower()
+        return not any(re.search(b, visible) for b in BANNED)
+    kept = [f for f in reframed
+            if f.get("sentiment") != "DROPPED" and str(f.get("interpretation", "")).strip()
+            and _user_facing_clean(f)]
+    final_frags = clean + kept
+    dropped = len(reframed) - len(kept)
     out = FINAL / "kb_v1.yaml"
     out.write_text(yaml.safe_dump({"version": "1.0-unverified", "count": len(final_frags),
                                    "note": "ALL fragments verified:false until consultant review",
