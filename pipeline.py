@@ -225,13 +225,40 @@ def safety_pass():
         text = json.dumps(frag).lower()
         (needs_reframe if any(re.search(b, text) for b in BANNED) else clean).append(frag)
     print(f"[safety] {len(clean)} clean, {len(needs_reframe)} need reframing")
-    reframed = []
-    for i in range(0, len(needs_reframe), 20):  # batch reframes
-        batch = needs_reframe[i:i+20]
-        raw = _call_claude(SAFETY_PROMPT, yaml.safe_dump({"fragments": batch}, width=100))
-        raw = re.sub(r"^```ya?ml\s*|```\s*$", "", raw.strip(), flags=re.M)
-        reframed += (yaml.safe_load(raw) or {}).get("fragments", [])
-        print(f"  reframed batch {i//20 + 1}")
+
+    REFRAMED = OUT / "reframed"; REFRAMED.mkdir(parents=True, exist_ok=True)
+
+    def _reframe(frags, depth=0):
+        """Reframe a batch; retry on invalid YAML, then bisect, like extraction."""
+        user = yaml.safe_dump({"fragments": frags}, allow_unicode=True, width=100)
+        for attempt in (1, 2):
+            raw = _call_claude(SAFETY_PROMPT, user if attempt == 1 else
+                               user + "\n\nYour previous output was invalid YAML. Output ONLY valid YAML.")
+            raw = re.sub(r"^```ya?ml\s*|```\s*$", "", raw.strip(), flags=re.M)
+            try:
+                return (yaml.safe_load(raw) or {}).get("fragments", [])
+            except yaml.YAMLError:
+                continue
+        if depth >= 3 or len(frags) <= 1:
+            raise RuntimeError(f"reframe failed for fragment(s): "
+                               f"{[f.get('kb_id') for f in frags]}")
+        mid = len(frags) // 2
+        print(f"  [split] reframe batch of {len(frags)} -> {mid} + {len(frags)-mid}")
+        return _reframe(frags[:mid], depth + 1) + _reframe(frags[mid:], depth + 1)
+
+    reframed, BATCH = [], 10
+    for i in range(0, len(needs_reframe), BATCH):
+        batch = needs_reframe[i:i+BATCH]
+        key = hashlib.md5(json.dumps(sorted(str(f.get("kb_id", j))
+              for j, f in enumerate(batch, i))).encode()).hexdigest()[:12]
+        ck = REFRAMED / f"batch_{key}.yaml"
+        if ck.exists():
+            reframed += (yaml.safe_load(ck.read_text()) or {}).get("fragments", [])
+            print(f"  [skip] reframe batch {i//BATCH + 1} (checkpointed)"); continue
+        out_frags = _reframe(batch)
+        ck.write_text(yaml.safe_dump({"fragments": out_frags}, allow_unicode=True, width=100))
+        reframed += out_frags
+        print(f"  reframed batch {i//BATCH + 1}/{(len(needs_reframe)+BATCH-1)//BATCH}")
     # verify reframes are clean in USER-FACING fields only; original_claim is the audit
     # trail and legitimately retains the source's banned wording — never scan it here.
     def _user_facing_clean(f):
