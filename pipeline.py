@@ -131,7 +131,7 @@ def _call_claude(system: str, user: str, retries: int = 4) -> str:
         r = requests.post("https://api.anthropic.com/v1/messages",
             headers={"x-api-key": API_KEY, "anthropic-version": "2023-06-01",
                      "content-type": "application/json"},
-            json={"model": MODEL, "max_tokens": 8000, "temperature": 0,
+            json={"model": MODEL, "max_tokens": 16000, "temperature": 0,
                   "system": system,
                   "messages": [{"role": "user", "content": user}]},
             timeout=600)
@@ -143,34 +143,51 @@ def _call_claude(system: str, user: str, retries: int = 4) -> str:
         raise RuntimeError(f"API error {r.status_code}: {r.text[:300]}")
     raise RuntimeError("retries exhausted")
 
+def _extract_text_block(src_id: str, idx: str, text: str, depth: int = 0) -> list:
+    """Extract fragments from a text block; on invalid/truncated YAML, retry once,
+    then bisect the text and recurse (handles output-token truncation on dense chapters)."""
+    user = (f"SOURCE_ID: {src_id}\nCHUNK_INDEX: {idx}\n\n"
+            f"---BEGIN SOURCE TEXT---\n{text}\n---END SOURCE TEXT---")
+    for attempt in (1, 2):
+        raw = _call_claude(EXTRACT_PROMPT, user if attempt == 1 else
+                           user + "\n\nYour previous output was invalid YAML. Output ONLY valid YAML.")
+        raw = re.sub(r"^```ya?ml\s*|```\s*$", "", raw.strip(), flags=re.M)
+        try:
+            return (yaml.safe_load(raw) or {}).get("fragments", [])
+        except yaml.YAMLError:
+            continue
+    if depth >= 3 or len(text) < 2000:
+        raise RuntimeError(f"{src_id}__{idx}: unparseable even after bisection")
+    mid = text.rfind("\n\n", len(text) // 3, 2 * len(text) // 3)
+    if mid == -1: mid = len(text) // 2
+    print(f"  [split] {src_id}__{idx}: output truncated/invalid, bisecting "
+          f"({len(text)//1024} KB -> 2x ~{len(text)//2048} KB)")
+    return (_extract_text_block(src_id, idx + "a", text[:mid], depth + 1)
+            + _extract_text_block(src_id, idx + "b", text[mid:], depth + 1))
+
 def _extract_one(chunk_file: Path) -> Path:
     out = EXTRACTED / (chunk_file.stem + ".yaml")
     if out.exists(): return out
     src_id, idx = chunk_file.stem.split("__")
-    user = (f"SOURCE_ID: {src_id}\nCHUNK_INDEX: {idx}\n\n"
-            f"---BEGIN SOURCE TEXT---\n{chunk_file.read_text()}\n---END SOURCE TEXT---")
-    raw = _call_claude(EXTRACT_PROMPT, user)
-    raw = re.sub(r"^```ya?ml\s*|```\s*$", "", raw.strip(), flags=re.M)
-    try:
-        yaml.safe_load(raw)  # validate before writing
-    except yaml.YAMLError:
-        raw = _call_claude(EXTRACT_PROMPT,
-                           user + "\n\nYour previous output was invalid YAML. Output ONLY valid YAML.")
-        raw = re.sub(r"^```ya?ml\s*|```\s*$", "", raw.strip(), flags=re.M)
-        yaml.safe_load(raw)
-    out.write_text(raw)
+    frags = _extract_text_block(src_id, idx, chunk_file.read_text())
+    out.write_text(yaml.safe_dump({"fragments": frags}, allow_unicode=True, width=100))
     return out
 
 def llm_extract():
     files = sorted(CHUNKS.glob("*.txt"))
     todo = [f for f in files if not (EXTRACTED / (f.stem + ".yaml")).exists()]
     print(f"[extract] {len(todo)}/{len(files)} chunks remaining, {WORKERS} workers")
+    failures = []
     with ThreadPoolExecutor(max_workers=WORKERS) as pool:
         futures = {pool.submit(_extract_one, f): f for f in todo}
         for fut in as_completed(futures):
             f = futures[fut]
             try: fut.result(); print(f"  [ok] {f.stem}")
-            except Exception as e: print(f"  [FAIL] {f.stem}: {e}")
+            except Exception as e:
+                print(f"  [FAIL] {f.stem}: {e}"); failures.append(f.stem)
+    if failures:
+        raise RuntimeError(f"{len(failures)} chunk(s) failed extraction: {failures} — "
+                           f"redeploy to retry just these (completed chunks are checkpointed)")
 
 # ---------------------------------------------------------------- stage 5: merge + dedupe
 def merge_dedupe():
