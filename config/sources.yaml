@@ -1,0 +1,29 @@
+# Verified public-domain / reference sources (checked 2026-07-31)
+# copyright_status governs how the extractor treats each source (see extract.md)
+sources:
+  - id: benham_1900
+    title: "The Laws of Scientific Hand Reading"
+    author: "William G. Benham"
+    year: 1900
+    copyright_status: public_domain        # ideas AND prose free to use
+    url: "http://iapsop.com/ssoc/1902__benham___laws_of_scientific_hand_reading.pdf"
+    mirror: "https://ia803200.us.archive.org/16/items/in.ernet.dli.2015.126681/2015.126681.The-Laws-Of-Scientific-Hand-Reading.pdf"
+    notes: "IAPSOP copy is text-indexed (skips OCR). ~600pp, the master rule catalog."
+
+  - id: cheiro_language
+    title: "The Language of the Hand"
+    author: "Cheiro (William John Warner)"
+    year: 1894
+    copyright_status: public_domain
+    url: ""   # locate on archive.org: search 'cheiro language of the hand', pick earliest scan
+    notes: "Indian-influenced Western palmistry. Fill URL before running."
+
+  - id: sen_hast_samudrika
+    title: "Hast Samudrika Shastra"
+    author: "K. C. Sen"
+    year: 1960
+    copyright_status: in_copyright_reference_only   # IDEAS ONLY - extractor must fully rewrite
+    url: ""   # archive.org DLI item in.ernet.dli.2015.125592
+    notes: "Indian terminology, parvat names, shubh chinha. Extraction mode: paraphrase-only."
+
+  # Add 1-2 Hindi Hast Rekha DLI scans here after manually confirming quality of OCR.
