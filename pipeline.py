@@ -222,8 +222,13 @@ def safety_pass():
     data = yaml.safe_load((FINAL / "kb_merged.yaml").read_text())
     clean, needs_reframe = [], []
     for frag in data["fragments"]:
+        frag.setdefault("sentiment", "neutral"); frag.setdefault("category", "other")
         text = json.dumps(frag).lower()
-        (needs_reframe if any(re.search(b, text) for b in BANNED) else clean).append(frag)
+        # flag on EITHER the extractor's semantic BANNED tag OR a regex term hit —
+        # euphemistic phrasings carry the tag without tripping the wordlist
+        flagged = (frag.get("sentiment") == "BANNED"
+                   or any(re.search(b, text) for b in BANNED))
+        (needs_reframe if flagged else clean).append(frag)
     print(f"[safety] {len(clean)} clean, {len(needs_reframe)} need reframing")
 
     REFRAMED = OUT / "reframed"; REFRAMED.mkdir(parents=True, exist_ok=True)
